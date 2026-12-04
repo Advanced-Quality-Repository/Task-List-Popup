@@ -1,0 +1,1713 @@
+"""A small persistent task list that can be shown when Windows is unlocked."""
+
+import copy
+import html
+import re
+import sys
+import uuid
+from datetime import date
+from pathlib import Path
+
+from PyQt6.QtCore import QDate, QLockFile, QSignalBlocker, QStandardPaths, QTimer, Qt
+from PyQt6.QtGui import QColor, QFont
+from PyQt6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QCompleter,
+    QDialog,
+    QDialogButtonBox,
+    QDateEdit,
+    QFrame,
+    QGridLayout,
+    QHeaderView,
+    QHBoxLayout,
+    QInputDialog,
+    QLayout,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
+    QRadioButton,
+    QScrollArea,
+    QSizePolicy,
+    QTableWidget,
+    QTableWidgetItem,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from excel_export import export_programs_to_open_excel
+from task_storage import (
+    HOMELINE_VALUES,
+    PROGRAM_INFO_FIELDS,
+    PROGRAM_MILESTONES,
+    PROGRAM_TABLE_FIELDS,
+    Program,
+    ProgramGage,
+    ProgramStore,
+    Task,
+    TASK_PRIORITIES,
+    TaskStore,
+)
+
+PROGRAM_INFO_LAYOUT = {
+    "Type": (0, 0),
+    "Math": (0, 2),
+    "Gage": (1, 0),
+    "GD&T#": (1, 2),
+    "Supplier": (2, 0),
+    "Homeline": (2, 2),
+    "TID#": (3, 0),
+    "Gage#": (3, 2),
+}
+DRAFT_GAGE_ID = "__new_gage_draft__"
+
+
+def parse_tasks(text: str) -> list[str]:
+    """Split pasted lines into task names and remove common bullet markers."""
+    tasks = []
+    for line in text.splitlines():
+        task = re.sub(r"^\s*(?:[-*•]\s+|\d+[.)]\s+)", "", line).strip()
+        if task:
+            tasks.append(task)
+    return tasks
+
+
+def acquire_instance_lock(path: Path) -> QLockFile | None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock = QLockFile(str(path))
+    if lock.tryLock(0):
+        return lock
+    if lock.error() == QLockFile.LockError.LockFailedError:
+        return None
+    raise OSError(f"Could not create application lock file: {path}")
+
+
+class TaskEditorDialog(QDialog):
+    def __init__(
+        self,
+        task: str,
+        notes: str,
+        due_date: str = "",
+        priority: str = "Normal",
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Edit task")
+        self.setMinimumWidth(400)
+
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel("Task"))
+        self.task_input = QPlainTextEdit()
+        self.task_input.setPlainText(task)
+        self.task_input.setMaximumHeight(90)
+        layout.addWidget(self.task_input)
+
+        layout.addWidget(QLabel("Notes (shown below the task)"))
+        self.notes_input = QPlainTextEdit()
+        self.notes_input.setPlaceholderText("Add notes or details...")
+        self.notes_input.setPlainText(notes)
+        self.notes_input.setMinimumHeight(110)
+        layout.addWidget(self.notes_input)
+
+        due_date_row = QHBoxLayout()
+        self.due_date_enabled = QCheckBox("Due date")
+        due_date_row.addWidget(self.due_date_enabled)
+        self.due_date_input = QDateEdit()
+        self.due_date_input.setCalendarPopup(True)
+        self.due_date_input.setDisplayFormat("yyyy-MM-dd")
+        parsed_due_date = QDate.fromString(due_date, "yyyy-MM-dd")
+        self.due_date_input.setDate(
+            parsed_due_date if parsed_due_date.isValid() else QDate.currentDate()
+        )
+        self.due_date_enabled.setChecked(bool(due_date))
+        self.due_date_input.setEnabled(bool(due_date))
+        self.due_date_enabled.toggled.connect(self.due_date_input.setEnabled)
+        due_date_row.addWidget(self.due_date_input)
+        due_date_row.addStretch()
+        layout.addLayout(due_date_row)
+
+        priority_row = QHBoxLayout()
+        priority_row.addWidget(QLabel("Priority"))
+        self.priority_input = QComboBox()
+        self.priority_input.addItems(TASK_PRIORITIES)
+        self.priority_input.setCurrentText(
+            priority if priority in TASK_PRIORITIES else "Normal"
+        )
+        priority_row.addWidget(self.priority_input)
+        priority_row.addStretch()
+        layout.addLayout(priority_row)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Save
+            | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def values(self) -> tuple[str, str, str, str]:
+        return (
+            self.task_input.toPlainText().strip(),
+            self.notes_input.toPlainText().strip(),
+            self.due_date_input.date().toString("yyyy-MM-dd")
+            if self.due_date_enabled.isChecked()
+            else "",
+            self.priority_input.currentText(),
+        )
+
+
+class CompletionNoteDialog(QDialog):
+    def __init__(self, task: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Complete task")
+        self.setMinimumWidth(400)
+
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel(f"What did you do to close this task?\n{task}"))
+        self.note_input = QPlainTextEdit()
+        self.note_input.setPlaceholderText("Add a closing note (optional)...")
+        self.note_input.setMinimumHeight(100)
+        layout.addWidget(self.note_input)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Save
+            | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.button(QDialogButtonBox.StandardButton.Save).setText("Complete")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def note(self) -> str:
+        return self.note_input.toPlainText().strip()
+
+
+class TaskListWindow(QMainWindow):
+    def __init__(
+        self,
+        store: TaskStore,
+        popup: bool = False,
+        program_store: ProgramStore | None = None,
+    ) -> None:
+        super().__init__()
+        self.store = store
+        self.tasks = store.load()
+        self.program_store = program_store or ProgramStore(
+            store.path.with_name("programs.json")
+        )
+        self.programs = self.program_store.load()
+        self.program_controls: dict[str, dict[str, QWidget]] = {}
+        self.program_drafts: dict[str, ProgramGage] = {}
+        self.task_search_inputs: dict[str, QLineEdit] = {}
+        self.task_sort_inputs: dict[str, QComboBox] = {}
+        self._program_table_all_programs = False
+        self._gage_undo: tuple[str, ProgramGage, int, str, str] | None = None
+        self._gage_undo_generation = 0
+        self.popup = popup
+        self.setWindowTitle("Task List")
+        self.setMinimumSize(760, 600)
+        self.resize(980, 780)
+        if popup:
+            self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+
+        self.setStyleSheet(
+            """
+            QMainWindow { background: #f5f7fb; }
+            QLabel#title { color: #17233c; font-size: 25px; font-weight: 700; }
+            QLabel#subtitle { color: #667085; font-size: 13px; }
+            QPlainTextEdit {
+                background: white; border: 1px solid #d8deea; border-radius: 9px;
+                padding: 10px; font-size: 14px;
+            }
+            QPushButton {
+                background: #315ee7; color: white; border: none; border-radius: 8px;
+                padding: 9px 14px; font-weight: 600;
+            }
+            QPushButton:hover { background: #254dcc; }
+            QPushButton#secondary {
+                background: white; color: #344054; border: 1px solid #d8deea;
+            }
+            QPushButton#secondary:hover { background: #eef1f7; }
+            QFrame#taskRow {
+                background: white; border: 1px solid #e3e7ef; border-radius: 8px;
+            }
+            QCheckBox { color: #25314a; spacing: 10px; font-size: 14px; }
+            QCheckBox::indicator { width: 18px; height: 18px; }
+            QCheckBox:checked { color: #8791a3; }
+            """
+        )
+
+        central = QWidget()
+        self.setCentralWidget(central)
+        layout = QVBoxLayout(central)
+        layout.setContentsMargins(24, 22, 24, 20)
+        layout.setSpacing(12)
+
+        title = QLabel("Your task list")
+        title.setObjectName("title")
+        layout.addWidget(title)
+
+        self.tabs = QTabWidget()
+        self.task_views: dict[str, tuple[QLabel, QVBoxLayout]] = {}
+        self.tabs.addTab(self._create_task_page("current"), "Current")
+        self.tabs.addTab(self._create_task_page("history"), "History")
+        self.tabs.addTab(self._create_programs_page(), "Programs")
+        layout.addWidget(self.tabs, 1)
+
+        self.save_status_label = QLabel("All changes saved")
+        self.save_status_label.setAlignment(Qt.AlignmentFlag.AlignRight)
+        self.save_status_label.setStyleSheet("color: #667085; font-size: 12px;")
+        layout.addWidget(self.save_status_label)
+
+        self.task_controls = QWidget()
+        controls_layout = QVBoxLayout(self.task_controls)
+        controls_layout.setContentsMargins(0, 0, 0, 0)
+        self.input = QPlainTextEdit()
+        self.input.setPlaceholderText(
+            "Add tasks here, one per line\nExample:\n- Review notes\n- Send the update"
+        )
+        self.input.setMaximumHeight(100)
+        self.input.setTabChangesFocus(True)
+        controls_layout.addWidget(self.input)
+
+        buttons = QHBoxLayout()
+        add_button = QPushButton("Add tasks")
+        add_button.clicked.connect(self.add_tasks)
+        buttons.addWidget(add_button)
+        clear_button = QPushButton("Remove completed")
+        clear_button.setObjectName("secondary")
+        clear_button.clicked.connect(self.remove_completed)
+        buttons.addWidget(clear_button)
+        controls_layout.addLayout(buttons)
+        layout.addWidget(self.task_controls)
+        self.tabs.currentChanged.connect(
+            lambda index: self.task_controls.setVisible(index != 2)
+        )
+        self.render_tasks()
+
+    def _create_task_page(self, view: str) -> QWidget:
+        page = QWidget()
+        page_layout = QVBoxLayout(page)
+        page_layout.setContentsMargins(0, 8, 0, 0)
+
+        search_row = QHBoxLayout()
+        search_input = QLineEdit()
+        search_input.setPlaceholderText(f"Search {view} tasks...")
+        search_input.textChanged.connect(
+            lambda value, view=view: self.render_tasks()
+        )
+        self.task_search_inputs[view] = search_input
+        search_row.addWidget(search_input, 1)
+
+        sort_selector = QComboBox()
+        sort_selector.setAccessibleName(f"Sort {view} tasks")
+        sort_selector.addItem("Default order", "default")
+        sort_selector.addItem("Priority: High to Low", "priority_desc")
+        sort_selector.addItem("Priority: Low to High", "priority_asc")
+        sort_selector.addItem("Oldest first", "created_asc")
+        sort_selector.addItem("Newest first", "created_desc")
+        sort_selector.currentIndexChanged.connect(
+            lambda index: self.render_tasks()
+        )
+        self.task_sort_inputs[view] = sort_selector
+        search_row.addWidget(QLabel("Sort:"))
+        search_row.addWidget(sort_selector)
+        page_layout.addLayout(search_row)
+
+        summary = QLabel()
+        summary.setObjectName("subtitle")
+        page_layout.addWidget(summary)
+
+        task_container = QWidget()
+        task_layout = QVBoxLayout(task_container)
+        task_layout.setContentsMargins(0, 0, 0, 0)
+        task_layout.setSpacing(8)
+        task_layout.addStretch()
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setWidget(task_container)
+        page_layout.addWidget(scroll, 1)
+
+        self.task_views[view] = (summary, task_layout)
+        return page
+
+    def _create_programs_page(self) -> QWidget:
+        page = QWidget()
+        page_layout = QVBoxLayout(page)
+        page_layout.setContentsMargins(0, 8, 0, 0)
+        page_layout.setSpacing(8)
+
+        toolbar = QHBoxLayout()
+        toolbar.addWidget(QLabel("Program information and milestone tracking"))
+        toolbar.addStretch()
+        add_program_button = QPushButton("Add Program")
+        add_program_button.clicked.connect(
+            lambda checked=False: self.add_program()
+        )
+        toolbar.addWidget(add_program_button)
+        export_button = QPushButton("Write to Excel")
+        export_button.setObjectName("secondary")
+        export_button.clicked.connect(
+            lambda checked=False: self.write_to_excel()
+        )
+        toolbar.addWidget(export_button)
+        page_layout.addLayout(toolbar)
+
+        self.program_tabs = QTabWidget()
+        self.program_tabs.currentChanged.connect(
+            lambda index: self._render_program_table()
+        )
+        page_layout.addWidget(self.program_tabs, 3)
+
+        search_row = QHBoxLayout()
+        search_row.addWidget(QLabel("Search all programs:"))
+        self.program_search = QLineEdit()
+        self.program_search.setPlaceholderText(
+            "Program, type, supplier, gage, or gage number"
+        )
+        self.program_search.textChanged.connect(self._on_program_search_changed)
+        search_row.addWidget(self.program_search, 1)
+        page_layout.addLayout(search_row)
+
+        preview_header = QHBoxLayout()
+        preview_header.addWidget(QLabel("Data Preview"))
+        preview_header.addStretch()
+        self.delete_gage_button = QPushButton("Delete Selected Gage")
+        self.delete_gage_button.setObjectName("secondary")
+        self.delete_gage_button.setEnabled(False)
+        self.delete_gage_button.clicked.connect(
+            lambda checked=False: self.delete_selected_gage()
+        )
+        preview_header.addWidget(self.delete_gage_button)
+        self.undo_gage_button = QPushButton("Undo Delete")
+        self.undo_gage_button.setObjectName("secondary")
+        self.undo_gage_button.setEnabled(False)
+        self.undo_gage_button.setToolTip("Undo is available for 10 seconds.")
+        self.undo_gage_button.clicked.connect(
+            lambda checked=False: self.undo_delete_gage()
+        )
+        preview_header.addWidget(self.undo_gage_button)
+        page_layout.addLayout(preview_header)
+        self.program_table = QTableWidget(
+            0, len(PROGRAM_TABLE_FIELDS) + len(PROGRAM_MILESTONES)
+        )
+        headers = [label for label, _ in PROGRAM_TABLE_FIELDS]
+        headers.extend(PROGRAM_MILESTONES)
+        self.program_table.setHorizontalHeaderLabels(headers)
+        self.program_table.setEditTriggers(
+            QTableWidget.EditTrigger.DoubleClicked
+            | QTableWidget.EditTrigger.EditKeyPressed
+            | QTableWidget.EditTrigger.AnyKeyPressed
+        )
+        self.program_table.setSelectionBehavior(
+            QTableWidget.SelectionBehavior.SelectRows
+        )
+        self.program_table.itemSelectionChanged.connect(
+            lambda: self.delete_gage_button.setEnabled(
+                self.program_table.currentRow() >= 0
+            )
+        )
+        self.program_table.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAsNeeded
+        )
+        self.program_table.setVerticalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAsNeeded
+        )
+        self.program_table.setMinimumHeight(190)
+        self.program_table.horizontalHeader().setSectionResizeMode(
+            QHeaderView.ResizeMode.ResizeToContents
+        )
+        for column in range(self.program_table.columnCount()):
+            color = (
+                QColor("#a9d18e")
+                if column < len(PROGRAM_TABLE_FIELDS)
+                else QColor("#f4b183")
+            )
+            header_item = self.program_table.horizontalHeaderItem(column)
+            header_item.setBackground(color)
+            header_item.setForeground(QColor("#263238"))
+        page_layout.addWidget(self.program_table, 2)
+
+        self._render_program_tabs()
+        self._render_program_table()
+        self.program_table.itemChanged.connect(self._update_milestone_from_table)
+        self.program_table.setSortingEnabled(True)
+        self.program_table.horizontalHeader().sortIndicatorChanged.connect(
+            lambda column, order: QTimer.singleShot(
+                0, self._apply_program_table_filter
+            )
+        )
+        return page
+
+    def _render_program_tabs(self) -> None:
+        while self.program_tabs.count():
+            page = self.program_tabs.widget(0)
+            self.program_tabs.removeTab(0)
+            page.deleteLater()
+        self.program_controls.clear()
+
+        if not self.programs:
+            empty_state = QLabel(
+                "Add a program to enter its details and track milestones."
+            )
+            empty_state.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.program_tabs.addTab(empty_state, "No programs")
+            return
+
+        for program in self.programs:
+            page = self._create_program_page(program)
+            self.program_tabs.addTab(page, program["name"] or "Untitled program")
+
+    def _create_program_page(self, program: Program) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(10, 10, 10, 8)
+        layout.setSpacing(10)
+
+        name_row = QHBoxLayout()
+        name_row.addWidget(QLabel("Program:"))
+        name_input = QLineEdit(program["name"])
+        name_input.setStyleSheet("background: #e2f0d9;")
+        name_input.textEdited.connect(
+            lambda value, program_id=program["id"]: self.update_program_value(
+                program_id, "name", value
+            )
+        )
+        name_row.addWidget(name_input, 1)
+        layout.addLayout(name_row)
+
+        gage_row = QHBoxLayout()
+        gage_row.addWidget(QLabel("Select gage:"))
+        selector = QComboBox()
+        gage_row.addWidget(selector, 1)
+        add_gage_button = QPushButton("Add Gage")
+        add_gage_button.setEnabled(False)
+        add_gage_button.clicked.connect(
+            lambda checked=False, program_id=program["id"]: self.add_gage(program_id)
+        )
+        gage_row.addWidget(add_gage_button)
+        new_gage_button = QPushButton("New Gage")
+        new_gage_button.setObjectName("secondary")
+        new_gage_button.clicked.connect(
+            lambda checked=False, program_id=program["id"]: self.new_gage(program_id)
+        )
+        gage_row.addWidget(new_gage_button)
+        layout.addLayout(gage_row)
+
+        details_host = QWidget()
+        details_layout = QHBoxLayout(details_host)
+        details_layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(details_host, 1)
+
+        self.program_controls[program["id"]] = {
+            "name": name_input,
+            "selector": selector,
+            "add_gage": add_gage_button,
+            "new_gage": new_gage_button,
+            "details_host": details_host,
+        }
+        self._refresh_gage_selector(program["id"])
+        selector.currentIndexChanged.connect(
+            lambda index, program_id=program["id"]: self._select_program_gage(
+                program_id
+            )
+        )
+        self._render_gage_details(program["id"])
+        return page
+
+    @staticmethod
+    def _find_program_gage(program: Program, gage_id: str) -> ProgramGage | None:
+        return next((gage for gage in program["gages"] if gage["id"] == gage_id), None)
+
+    def _find_editing_gage(
+        self, program: Program, gage_id: str
+    ) -> ProgramGage | None:
+        if gage_id == DRAFT_GAGE_ID:
+            return self.program_drafts.get(program["id"])
+        return self._find_program_gage(program, gage_id)
+
+    @staticmethod
+    def _gage_label(gage: ProgramGage, index: int) -> str:
+        return gage["info"]["Gage"].strip() or f"Unnamed gage {index + 1}"
+
+    def _refresh_gage_selector(self, program_id: str) -> None:
+        program = next(item for item in self.programs if item["id"] == program_id)
+        selector = self.program_controls[program_id]["selector"]
+        active_id = selector.currentData()
+        blocker = QSignalBlocker(selector)
+        selector.clear()
+        selected_index = -1
+        for index, gage in enumerate(program["gages"]):
+            selector.addItem(self._gage_label(gage, index), gage["id"])
+            if gage["id"] == active_id:
+                selected_index = index
+        if program_id in self.program_drafts:
+            selector.addItem("New gage (unsaved)", DRAFT_GAGE_ID)
+            if active_id == DRAFT_GAGE_ID:
+                selected_index = selector.count() - 1
+        if selected_index < 0:
+            selected_index = selector.findData(program["selected_gage_id"])
+        if selected_index < 0 and program_id in self.program_drafts:
+            selected_index = selector.findData(DRAFT_GAGE_ID)
+        selector.setCurrentIndex(selected_index)
+        del blocker
+
+    def _render_gage_details(self, program_id: str) -> None:
+        program = next(item for item in self.programs if item["id"] == program_id)
+        controls = self.program_controls[program_id]
+        details_host = controls["details_host"]
+        details_layout = details_host.layout()
+        self._clear_layout(details_layout)
+
+        base_keys = {"name", "selector", "add_gage", "new_gage", "details_host"}
+        for key in list(controls):
+            if key not in base_keys:
+                del controls[key]
+
+        selector = controls["selector"]
+        active_id = selector.currentData()
+        gage = (
+            self.program_drafts.get(program_id)
+            if active_id == DRAFT_GAGE_ID
+            else self._find_program_gage(program, active_id or "")
+        )
+        controls["add_gage"].setEnabled(
+            gage is not None and active_id == DRAFT_GAGE_ID
+        )
+        if gage is None:
+            empty_state = QLabel(
+                "Choose New Gage to enter details, then Add Gage to save it."
+            )
+            empty_state.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            details_layout.addWidget(empty_state)
+            return
+
+        left_panel = QWidget()
+        left_layout = QVBoxLayout(left_panel)
+        left_layout.setContentsMargins(0, 0, 0, 0)
+
+        info_grid = QGridLayout()
+        info_grid.setObjectName(f"program-info-{program_id}-{gage['id']}")
+        info_controls: dict[str, QWidget] = {}
+        for field in PROGRAM_INFO_FIELDS:
+            row, column = PROGRAM_INFO_LAYOUT[field]
+            info_grid.addWidget(QLabel(f"{field}:"), row, column)
+            if field == "Homeline":
+                control = QComboBox()
+                control.addItem("")
+                control.addItems(HOMELINE_VALUES)
+                control.setCurrentText(gage["info"][field])
+                control.currentTextChanged.connect(
+                    lambda value, program_id=program_id, gage_id=gage["id"], key=field:
+                    self.update_gage_value(
+                        program_id, gage_id, key, value
+                    )
+                )
+            else:
+                control = QLineEdit(gage["info"][field])
+                if field in {"Type", "Supplier"}:
+                    completer = QCompleter(
+                        self._past_gage_values(field), control
+                    )
+                    completer.setCaseSensitivity(
+                        Qt.CaseSensitivity.CaseInsensitive
+                    )
+                    completer.setFilterMode(Qt.MatchFlag.MatchStartsWith)
+                    completer.setCompletionMode(
+                        QCompleter.CompletionMode.PopupCompletion
+                    )
+                    control.setCompleter(completer)
+                control.textChanged.connect(
+                    lambda value, program_id=program_id, gage_id=gage["id"], key=field:
+                    self.update_gage_value(
+                        program_id, gage_id, key, value
+                    )
+                )
+            control.setStyleSheet("background: #e2f0d9;")
+            info_grid.addWidget(control, row, column + 1)
+            info_controls[field] = control
+        left_layout.addLayout(info_grid)
+
+        milestones_box = QFrame()
+        milestones_box.setStyleSheet(
+            "QFrame { background: #fff2cc; border: 1px solid #f4b183; "
+            "border-radius: 6px; }"
+        )
+        milestones_grid = QGridLayout(milestones_box)
+        milestone_controls: dict[str, QWidget] = {}
+        for index, milestone in enumerate(PROGRAM_MILESTONES):
+            radio = QRadioButton(milestone)
+            radio.setAutoExclusive(False)
+            radio.setStyleSheet(
+                "QRadioButton { background: transparent; border: none; }"
+            )
+            radio.setChecked(bool(gage["milestones"][milestone]))
+
+            def mark_clicked(
+                checked=False,
+                program_id=program_id,
+                gage_id=gage["id"],
+                key=milestone,
+            ):
+                self.mark_program_milestone(program_id, gage_id, key)
+
+            radio.clicked.connect(mark_clicked)
+            milestones_grid.addWidget(radio, index // 4, index % 4)
+            milestone_controls[milestone] = radio
+        left_layout.addWidget(milestones_box)
+        left_layout.addStretch()
+        details_layout.addWidget(left_panel, 3)
+
+        notes_panel = QWidget()
+        notes_layout = QVBoxLayout(notes_panel)
+        notes_layout.setContentsMargins(0, 0, 0, 0)
+        notes_layout.addWidget(QLabel("Notes"))
+        notes_input = QPlainTextEdit()
+        notes_input.setPlaceholderText("Important information about this gage...")
+        notes_input.setPlainText(gage["notes"])
+        notes_input.textChanged.connect(
+            lambda program_id=program_id, gage_id=gage["id"], editor=notes_input:
+            self.update_gage_notes(program_id, gage_id, editor.toPlainText())
+        )
+        notes_layout.addWidget(notes_input, 1)
+        details_layout.addWidget(notes_panel, 2)
+
+        controls.update({
+            **info_controls,
+            "notes": notes_input,
+            **{
+                f"milestone:{milestone}": control
+                for milestone, control in milestone_controls.items()
+            },
+        })
+
+    def _past_gage_values(self, field: str) -> list[str]:
+        values = {}
+        for program in self.programs:
+            for gage in program["gages"]:
+                value = gage["info"][field].strip()
+                if value:
+                    values.setdefault(value.casefold(), value)
+        return sorted(values.values(), key=str.casefold)
+
+    @staticmethod
+    def _clear_layout(layout: QLayout) -> None:
+        while layout.count():
+            item = layout.takeAt(0)
+            widget = item.widget()
+            child_layout = item.layout()
+            if widget is not None:
+                widget.deleteLater()
+            elif child_layout is not None:
+                TaskListWindow._clear_layout(child_layout)
+                child_layout.deleteLater()
+
+    def _select_program_gage(self, program_id: str) -> None:
+        program = next(item for item in self.programs if item["id"] == program_id)
+        selector = self.program_controls[program_id]["selector"]
+        gage_id = selector.currentData()
+        if gage_id == DRAFT_GAGE_ID:
+            self._render_gage_details(program_id)
+            return
+        if not gage_id or gage_id == program["selected_gage_id"]:
+            return
+        previous = program["selected_gage_id"]
+        program["selected_gage_id"] = gage_id
+        if not self.save_programs():
+            program["selected_gage_id"] = previous
+            self._refresh_gage_selector(program_id)
+            return
+        self._render_gage_details(program_id)
+        self._render_program_table()
+
+    def add_gage(self, program_id: str) -> None:
+        program = next(item for item in self.programs if item["id"] == program_id)
+        draft = self.program_drafts.get(program_id)
+        if draft is None:
+            return
+        name = draft["info"]["Gage"].strip()
+        if not name:
+            QMessageBox.warning(
+                self, "Gage name required", "Enter a gage name or number."
+            )
+            return
+        if any(
+            gage["info"]["Gage"].strip().casefold() == name.casefold()
+            for gage in program["gages"]
+        ):
+            QMessageBox.warning(
+                self, "Gage already exists", "Choose a unique gage name or number."
+            )
+            return
+
+        saved_gage = copy.deepcopy(draft)
+        saved_gage["id"] = uuid.uuid4().hex
+        saved_gage["info"]["Gage"] = name
+        previous_selection = program["selected_gage_id"]
+        program["gages"].append(saved_gage)
+        program["selected_gage_id"] = saved_gage["id"]
+        if not self.save_programs():
+            program["gages"].pop()
+            program["selected_gage_id"] = previous_selection
+            return
+        del self.program_drafts[program_id]
+        self._refresh_gage_selector(program_id)
+        self._render_gage_details(program_id)
+        self._render_program_table()
+
+    def new_gage(self, program_id: str) -> None:
+        draft = self.program_drafts.get(program_id)
+        if draft is not None and (
+            any(draft["info"].values())
+            or any(draft["milestones"].values())
+            or draft["notes"]
+        ):
+            answer = QMessageBox.question(
+                self,
+                "Discard unsaved gage?",
+                "Discard this unsaved gage and start a blank one?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+
+        self.program_drafts[program_id] = {
+            "id": DRAFT_GAGE_ID,
+            "info": {field: "" for field in PROGRAM_INFO_FIELDS},
+            "milestones": {milestone: "" for milestone in PROGRAM_MILESTONES},
+            "notes": "",
+        }
+        self._set_save_status("Saved", "#16803c")
+        self._refresh_gage_selector(program_id)
+        selector = self.program_controls[program_id]["selector"]
+        selector.setCurrentIndex(selector.findData(DRAFT_GAGE_ID))
+        self._render_gage_details(program_id)
+
+    def add_program(self, name: str | None = None) -> None:
+        if name is None:
+            name, accepted = QInputDialog.getText(self, "Add program", "Program name:")
+            if not accepted:
+                return
+        name = name.strip()
+        if not name:
+            QMessageBox.warning(self, "Program name required", "Enter a program name.")
+            return
+        if any(
+            program["name"].casefold() == name.casefold()
+            for program in self.programs
+        ):
+            QMessageBox.warning(
+                self, "Program already exists", "Choose a unique program name."
+            )
+            return
+
+        program: Program = {
+            "id": uuid.uuid4().hex,
+            "name": name,
+            "gages": [],
+            "selected_gage_id": "",
+        }
+        self.programs.append(program)
+        if not self.save_programs():
+            self.programs.pop()
+            return
+        self._render_program_tabs()
+        self._render_program_table()
+        self.program_tabs.setCurrentIndex(self.program_tabs.count() - 1)
+        self.new_gage(program["id"])
+
+    def save_programs(self) -> bool:
+        try:
+            self.program_store.save(self.programs)
+        except OSError as error:
+            self._set_save_status("Program save failed", "#b42318")
+            QMessageBox.critical(
+                self,
+                "Could not save programs",
+                f"Program changes could not be saved:\n{error}",
+            )
+            return False
+        self._set_save_status("Saved", "#16803c")
+        return True
+
+    def write_to_excel(self) -> None:
+        try:
+            row_count = export_programs_to_open_excel(self.programs)
+        except RuntimeError as error:
+            QMessageBox.warning(self, "Could not write to Excel", str(error))
+            return
+        QMessageBox.information(
+            self,
+            "Excel updated",
+            f"Wrote {row_count} gage row(s) to the Gage Summary worksheet. "
+            "Save the workbook in Excel to keep these changes.",
+        )
+
+    def delete_selected_gage(self) -> None:
+        row = self.program_table.currentRow()
+        if row < 0:
+            return
+
+        first_cell = self.program_table.item(row, 0)
+        gage_id = first_cell.data(Qt.ItemDataRole.UserRole) if first_cell else None
+        program_id = (
+            first_cell.data(Qt.ItemDataRole.UserRole + 1) if first_cell else None
+        )
+        program = next(
+            (entry for entry in self.programs if entry["id"] == program_id), None
+        )
+        if program is None:
+            return
+        gage = self._find_program_gage(program, gage_id or "")
+        if gage is None:
+            return
+        gage_index = program["gages"].index(gage)
+        name = gage["info"]["Gage"].strip() or "this unnamed gage"
+        answer = QMessageBox.question(
+            self,
+            "Delete gage",
+            f"Delete {name} and its saved details?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+
+        previous = copy.deepcopy(program)
+        previous_selection = program["selected_gage_id"]
+        program["gages"].pop(gage_index)
+        if program["selected_gage_id"] == gage["id"]:
+            program["selected_gage_id"] = (
+                program["gages"][min(gage_index, len(program["gages"]) - 1)]["id"]
+                if program["gages"]
+                else ""
+            )
+        if not self.save_programs():
+            program.update(previous)
+            return
+
+        self._gage_undo_generation += 1
+        generation = self._gage_undo_generation
+        self._gage_undo = (
+            program["id"],
+            copy.deepcopy(gage),
+            gage_index,
+            previous_selection,
+            program["selected_gage_id"],
+        )
+        self.undo_gage_button.setEnabled(True)
+        QTimer.singleShot(
+            10_000, lambda generation=generation: self._expire_gage_undo(generation)
+        )
+        self._refresh_gage_selector(program["id"])
+        self._render_gage_details(program["id"])
+        self._render_program_table()
+
+    def _expire_gage_undo(self, generation: int) -> None:
+        if generation != self._gage_undo_generation:
+            return
+        self._gage_undo = None
+        self.undo_gage_button.setEnabled(False)
+
+    def undo_delete_gage(self) -> None:
+        if self._gage_undo is None:
+            return
+        program_id, gage, original_index, selected_before, selected_after = (
+            self._gage_undo
+        )
+        program = next(
+            (entry for entry in self.programs if entry["id"] == program_id), None
+        )
+        if program is None:
+            self._expire_gage_undo(self._gage_undo_generation)
+            return
+
+        deleted_name = gage["info"]["Gage"].strip().casefold()
+        if deleted_name and any(
+            item["info"]["Gage"].strip().casefold() == deleted_name
+            for item in program["gages"]
+        ):
+            QMessageBox.warning(
+                self,
+                "Could not undo deletion",
+                "A gage with this name or number already exists.",
+            )
+            return
+
+        previous = copy.deepcopy(program)
+        insert_at = min(original_index, len(program["gages"]))
+        program["gages"].insert(insert_at, copy.deepcopy(gage))
+        if program["selected_gage_id"] == selected_after:
+            program["selected_gage_id"] = selected_before
+        if not self.save_programs():
+            program.update(previous)
+            return
+
+        self._gage_undo_generation += 1
+        self._gage_undo = None
+        self.undo_gage_button.setEnabled(False)
+        self._refresh_gage_selector(program_id)
+        self._render_gage_details(program_id)
+        self._render_program_table()
+
+    def update_program_value(self, program_id: str, field: str, value: str) -> None:
+        program = next(
+            (item for item in self.programs if item["id"] == program_id), None
+        )
+        if program is None:
+            return
+        previous = copy.deepcopy(program)
+        if field == "name":
+            name = value.strip()
+            if any(
+                item["id"] != program_id
+                and item["name"].casefold() == name.casefold()
+                for item in self.programs
+            ):
+                control = self.program_controls[program_id]["name"]
+                blocker = QSignalBlocker(control)
+                control.setText(previous["name"])
+                del blocker
+                QMessageBox.warning(
+                    self, "Program already exists", "Choose a unique program name."
+                )
+                return
+            program["name"] = name
+        if not self.save_programs():
+            program.update(previous)
+            control = self.program_controls[program_id][field]
+            blocker = QSignalBlocker(control)
+            control.setText(previous["name"])
+            del blocker
+            return
+        if field == "name":
+            tab_index = next(
+                index
+                for index, item in enumerate(self.programs)
+                if item["id"] == program_id
+            )
+            self.program_tabs.setTabText(
+                tab_index, program["name"] or "Untitled program"
+            )
+            self._update_program_name_preview(program)
+
+    def update_gage_value(
+        self, program_id: str, gage_id: str, field: str, value: str
+    ) -> None:
+        program = next(
+            (item for item in self.programs if item["id"] == program_id), None
+        )
+        if program is None:
+            return
+        gage = self._find_editing_gage(program, gage_id)
+        if gage is None:
+            return
+        previous = copy.deepcopy(gage)
+        if field == "Gage" and value.strip() and any(
+            item["id"] != gage_id
+            and item["info"]["Gage"].strip().casefold() == value.strip().casefold()
+            for item in program["gages"]
+        ):
+            control = self.program_controls[program_id]["Gage"]
+            blocker = QSignalBlocker(control)
+            control.setText(previous["info"]["Gage"])
+            del blocker
+            QMessageBox.warning(
+                self, "Gage already exists", "Choose a unique gage name or number."
+            )
+            return
+        gage["info"][field] = value
+        if gage_id == DRAFT_GAGE_ID:
+            self._set_save_status("Unsaved gage entry", "#9a6700")
+            return
+        if not self.save_programs():
+            gage.update(previous)
+            control = self.program_controls[program_id][field]
+            blocker = QSignalBlocker(control)
+            if isinstance(control, QComboBox):
+                control.setCurrentText(previous["info"][field])
+            elif isinstance(control, QLineEdit):
+                control.setText(previous["info"][field])
+            del blocker
+            return
+        if field == "Gage":
+            self._refresh_gage_selector(program_id)
+        self._update_gage_info_preview(program, gage, field)
+
+    def _update_program_name_preview(self, program: Program) -> None:
+        signals_were_blocked = self.program_table.blockSignals(True)
+        try:
+            items = [
+                self.program_table.item(row, 0)
+                for row in range(self.program_table.rowCount())
+                if self.program_table.item(row, 0) is not None
+                and self.program_table.item(row, 0).data(
+                    Qt.ItemDataRole.UserRole + 1
+                )
+                == program["id"]
+            ]
+            for item in items:
+                item.setText(program["name"])
+        finally:
+            self.program_table.blockSignals(signals_were_blocked)
+        if self._program_table_all_programs:
+            self._apply_program_table_filter()
+
+    def _update_gage_info_preview(
+        self, program: Program, gage: ProgramGage, field: str
+    ) -> None:
+        column = next(
+            (
+                index
+                for index, (_, info_field) in enumerate(PROGRAM_TABLE_FIELDS)
+                if info_field == field
+            ),
+            None,
+        )
+        if column is None:
+            return
+        row = next(
+            (
+                index
+                for index in range(self.program_table.rowCount())
+                if self.program_table.item(index, 0) is not None
+                and self.program_table.item(index, 0).data(
+                    Qt.ItemDataRole.UserRole
+                ) == gage["id"]
+                and self.program_table.item(index, 0).data(
+                    Qt.ItemDataRole.UserRole + 1
+                ) == program["id"]
+            ),
+            None,
+        )
+        if row is None:
+            return
+        item = self.program_table.item(row, column)
+        if item is None:
+            return
+        signals_were_blocked = self.program_table.blockSignals(True)
+        try:
+            item.setText(gage["info"][field])
+        finally:
+            self.program_table.blockSignals(signals_were_blocked)
+        if self._program_table_all_programs:
+            self._apply_program_table_filter()
+
+    def mark_program_milestone(
+        self, program_id: str, gage_id: str, milestone: str
+    ) -> None:
+        program = next(
+            (item for item in self.programs if item["id"] == program_id), None
+        )
+        if program is None:
+            return
+        gage = self._find_editing_gage(program, gage_id)
+        if gage is None:
+            return
+        previous = gage["milestones"][milestone]
+        gage["milestones"][milestone] = date.today().isoformat()
+        if gage_id == DRAFT_GAGE_ID:
+            self._set_save_status("Unsaved gage entry", "#9a6700")
+            return
+        if not self.save_programs():
+            gage["milestones"][milestone] = previous
+            if program["selected_gage_id"] == gage_id:
+                control = self.program_controls[program_id][f"milestone:{milestone}"]
+                blocker = QSignalBlocker(control)
+                control.setChecked(bool(previous))
+                del blocker
+            return
+        if program["selected_gage_id"] == gage_id:
+            control = self.program_controls[program_id][f"milestone:{milestone}"]
+            blocker = QSignalBlocker(control)
+            control.setChecked(True)
+            del blocker
+        self._render_program_table()
+
+    def update_gage_notes(self, program_id: str, gage_id: str, notes: str) -> None:
+        program = next(
+            (item for item in self.programs if item["id"] == program_id), None
+        )
+        if program is None:
+            return
+        gage = self._find_editing_gage(program, gage_id)
+        if gage is None:
+            return
+        previous = gage["notes"]
+        gage["notes"] = notes
+        if gage_id == DRAFT_GAGE_ID:
+            self._set_save_status("Unsaved gage entry", "#9a6700")
+            return
+        if not self.save_programs():
+            gage["notes"] = previous
+            control = self.program_controls[program_id]["notes"]
+            blocker = QSignalBlocker(control)
+            control.setPlainText(previous)
+            del blocker
+
+    def _render_program_table(self) -> None:
+        signals_were_blocked = self.program_table.blockSignals(True)
+        sorting_was_enabled = self.program_table.isSortingEnabled()
+        try:
+            self.program_table.setSortingEnabled(False)
+            self.program_table.clearSelection()
+            self.program_table.setCurrentCell(-1, -1)
+            program_index = self.program_tabs.currentIndex()
+            query = self.program_search.text().strip()
+            self._program_table_all_programs = bool(query)
+            program_rows = []
+            if query:
+                program_rows = [
+                    (program, gage)
+                    for program in self.programs
+                    for gage in program["gages"]
+                ]
+            elif 0 <= program_index < len(self.programs):
+                program = self.programs[program_index]
+                program_rows = [(program, gage) for gage in program["gages"]]
+            self.program_table.setRowCount(len(program_rows))
+            for row, (program, gage) in enumerate(program_rows):
+                values = [program["name"]]
+                values.extend(
+                    gage["info"][field]
+                    for _, field in PROGRAM_TABLE_FIELDS[1:]
+                )
+                values.extend(
+                    gage["milestones"][milestone]
+                    for milestone in PROGRAM_MILESTONES
+                )
+                for column, value in enumerate(values):
+                    item = QTableWidgetItem(value)
+                    item.setData(Qt.ItemDataRole.UserRole, gage["id"])
+                    item.setData(Qt.ItemDataRole.UserRole + 1, program["id"])
+                    if column >= len(PROGRAM_TABLE_FIELDS):
+                        item.setFlags(item.flags() | Qt.ItemFlag.ItemIsEditable)
+                    else:
+                        item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                    self.program_table.setItem(row, column, item)
+        finally:
+            self.program_table.setSortingEnabled(sorting_was_enabled)
+            self.program_table.blockSignals(signals_were_blocked)
+            self._apply_program_table_filter()
+            self.delete_gage_button.setEnabled(
+                self.program_table.currentRow() >= 0
+            )
+
+    def _on_program_search_changed(self, value: str) -> None:
+        search_all_programs = bool(value.strip())
+        if search_all_programs != self._program_table_all_programs:
+            self._render_program_table()
+            return
+        self.program_table.clearSelection()
+        self.program_table.setCurrentCell(-1, -1)
+        self._apply_program_table_filter()
+        self.delete_gage_button.setEnabled(False)
+
+    def _apply_program_table_filter(self) -> None:
+        query = self.program_search.text().strip().casefold()
+        active_index = self.program_tabs.currentIndex()
+        active_program_id = (
+            self.programs[active_index]["id"]
+            if 0 <= active_index < len(self.programs)
+            else ""
+        )
+        programs_by_id = {program["id"]: program for program in self.programs}
+        gages_by_key = {
+            (program["id"], gage["id"]): gage
+            for program in self.programs
+            for gage in program["gages"]
+        }
+        for row in range(self.program_table.rowCount()):
+            item = self.program_table.item(row, 0)
+            if item is None:
+                self.program_table.setRowHidden(row, True)
+                continue
+            program_id = item.data(Qt.ItemDataRole.UserRole + 1)
+            gage_id = item.data(Qt.ItemDataRole.UserRole)
+            program = programs_by_id.get(program_id)
+            gage = gages_by_key.get((program_id, gage_id))
+            if program is None or gage is None:
+                self.program_table.setRowHidden(row, True)
+                continue
+            searchable_values = (
+                program["name"],
+                gage["info"]["Type"],
+                gage["info"]["Supplier"],
+                gage["info"]["Gage"],
+                gage["info"]["Gage#"],
+            )
+            in_scope = self._program_table_all_programs or (
+                program_id == active_program_id
+            )
+            matches = not query or any(
+                query in value.casefold() for value in searchable_values
+            )
+            self.program_table.setRowHidden(row, not (in_scope and matches))
+
+    def _update_milestone_from_table(self, item: QTableWidgetItem) -> None:
+        milestone_column = item.column() - len(PROGRAM_TABLE_FIELDS)
+        if (
+            milestone_column < 0
+            or milestone_column >= len(PROGRAM_MILESTONES)
+        ):
+            return
+
+        program_id = item.data(Qt.ItemDataRole.UserRole + 1)
+        program = next(
+            (entry for entry in self.programs if entry["id"] == program_id), None
+        )
+        if program is None:
+            return
+        gage_id = item.data(Qt.ItemDataRole.UserRole)
+        gage = self._find_program_gage(program, gage_id or "")
+        if gage is None:
+            return
+        milestone = PROGRAM_MILESTONES[milestone_column]
+        previous = gage["milestones"][milestone]
+        value = item.text().strip()
+        if value:
+            try:
+                if date.fromisoformat(value).isoformat() != value:
+                    raise ValueError
+            except ValueError:
+                QMessageBox.warning(
+                    self,
+                    "Invalid milestone date",
+                    "Enter a date as YYYY-MM-DD, or clear the cell.",
+                )
+                blocker = QSignalBlocker(self.program_table)
+                item.setText(previous)
+                del blocker
+                return
+
+        gage["milestones"][milestone] = value
+        if not self.save_programs():
+            gage["milestones"][milestone] = previous
+            blocker = QSignalBlocker(self.program_table)
+            item.setText(previous)
+            del blocker
+        else:
+            blocker = QSignalBlocker(self.program_table)
+            item.setText(value)
+            del blocker
+
+        active_program_index = self.program_tabs.currentIndex()
+        if (
+            0 <= active_program_index < len(self.programs)
+            and self.programs[active_program_index]["id"] == program["id"]
+            and program["selected_gage_id"] == gage["id"]
+        ):
+            control = self.program_controls[program["id"]][f"milestone:{milestone}"]
+            blocker = QSignalBlocker(control)
+            control.setChecked(bool(gage["milestones"][milestone]))
+            del blocker
+
+    def save_tasks(self) -> bool:
+        try:
+            self.store.save(self.tasks)
+        except OSError as error:
+            self._set_save_status("Task save failed", "#b42318")
+            QMessageBox.critical(
+                self,
+                "Could not save tasks",
+                f"Your changes could not be saved:\n{error}",
+            )
+            return False
+        self._set_save_status("Saved", "#16803c")
+        return True
+
+    def _set_save_status(self, text: str, color: str) -> None:
+        self.save_status_label.setText(text)
+        self.save_status_label.setStyleSheet(
+            f"color: {color}; font-size: 12px;"
+        )
+
+    def render_tasks(self) -> None:
+        for view, (summary, task_layout) in self.task_views.items():
+            while task_layout.count() > 1:
+                item = task_layout.takeAt(0)
+                widget = item.widget()
+                if widget is not None:
+                    widget.deleteLater()
+
+            status_tasks = [
+                task
+                for task in self.tasks
+                if task["completed"] == (view == "history")
+            ]
+            query = self.task_search_inputs[view].text().strip().casefold()
+            visible_tasks = [
+                task
+                for task in status_tasks
+                if not query
+                or any(
+                    query in task[field].casefold()
+                    for field in (
+                        "text",
+                        "notes",
+                        "completion_note",
+                        "due_date",
+                        "priority",
+                    )
+                )
+            ]
+            visible_tasks = self._sort_tasks(
+                visible_tasks, self.task_sort_inputs[view].currentData()
+            )
+            for task in visible_tasks:
+                row = QFrame()
+                row.setObjectName("taskRow")
+                row_layout = QVBoxLayout(row)
+                row_layout.setContentsMargins(12, 8, 8, 8)
+                row_layout.setSpacing(6)
+                task_line = QHBoxLayout()
+                checkbox = QCheckBox()
+                checkbox.setAccessibleName(task["text"])
+                checkbox.setToolTip(
+                    "Reopen task" if task["completed"] else "Mark task complete"
+                )
+                checkbox.setChecked(task["completed"])
+                checkbox.toggled.connect(
+                    lambda checked, task_id=task["id"]: self.set_completed(
+                        task_id, checked
+                    )
+                )
+                task_line.addWidget(checkbox, alignment=Qt.AlignmentFlag.AlignTop)
+
+                task_label = QLabel()
+                safe_text = "<br>".join(
+                    html.escape(line) for line in task["text"].splitlines()
+                )
+                created_at = self._format_created_date(task["created_at"])
+                if created_at:
+                    safe_text += (
+                        f'<span style="color: #98a2b3; font-size: 12px;">'
+                        f" · {html.escape(created_at)}</span>"
+                    )
+                task_label.setTextFormat(Qt.TextFormat.RichText)
+                task_label.setText(safe_text)
+                task_label.setWordWrap(True)
+                task_label.setSizePolicy(
+                    QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred
+                )
+                if task["completed"]:
+                    font = QFont(task_label.font())
+                    font.setStrikeOut(True)
+                    task_label.setFont(font)
+                    task_label.setStyleSheet("color: #8791a3;")
+                task_line.addWidget(task_label, 1)
+
+                priority_selector = QComboBox()
+                priority_selector.setObjectName("taskPriority")
+                priority_selector.setAccessibleName(
+                    f"Priority for {task['text']}"
+                )
+                priority_selector.setToolTip("Change task priority")
+                priority_selector.addItems(TASK_PRIORITIES)
+                priority_selector.setCurrentText(task["priority"])
+                self._style_priority_selector(priority_selector, task["priority"])
+                priority_selector.currentTextChanged.connect(
+                    lambda value, task_id=task["id"], selector=priority_selector:
+                    self.update_task_priority(
+                        task_id, value, selector
+                    )
+                )
+                task_line.addWidget(
+                    priority_selector, alignment=Qt.AlignmentFlag.AlignTop
+                )
+
+                edit_button = QPushButton("Edit")
+                edit_button.setObjectName("secondary")
+                edit_button.setToolTip("Edit task or add notes")
+                edit_button.clicked.connect(
+                    lambda checked=False, task_id=task["id"]: self.edit_task(task_id)
+                )
+                task_line.addWidget(edit_button)
+
+                delete_button = QPushButton("×")
+                delete_button.setObjectName("secondary")
+                delete_button.setFixedWidth(34)
+                delete_button.setToolTip("Delete this task")
+                delete_button.clicked.connect(
+                    lambda checked=False, task_id=task["id"]: self.delete_task(task_id)
+                )
+                task_line.addWidget(delete_button)
+                row_layout.addLayout(task_line)
+
+                if task["due_date"]:
+                    due_date_text = (
+                        f"Due {self._format_created_date(task['due_date'])}"
+                    )
+                    due_label = QLabel(due_date_text)
+                    due_label.setContentsMargins(28, 0, 40, 0)
+                    due_label.setStyleSheet(
+                        "color: #b42318; font-size: 12px;"
+                        if not task["completed"] and task["due_date"] < date.today().isoformat()
+                        else "color: #667085; font-size: 12px;"
+                    )
+                    row_layout.addWidget(due_label)
+
+                if task["notes"]:
+                    self._add_task_note(row_layout, f"Notes: {task['notes']}")
+                if task["completed"]:
+                    closed_at = task["completed_at"]
+                    closure = (
+                        f"Closed {closed_at}"
+                        if closed_at
+                        else "Closed (date unknown)"
+                    )
+                    if task["completion_note"]:
+                        closure += f": {task['completion_note']}"
+                    self._add_task_note(row_layout, closure)
+
+                task_layout.insertWidget(task_layout.count() - 1, row)
+
+            if view == "current":
+                count = len(visible_tasks)
+                if query:
+                    summary.setText(f"{count} of {len(status_tasks)} current tasks match")
+                else:
+                    summary.setText(
+                        f"{count} remaining · {len(self.tasks)} total"
+                        if count
+                        else "Nothing on the list yet. Add a task below."
+                    )
+            else:
+                count = len(visible_tasks)
+                if query:
+                    summary.setText(
+                        f"{count} of {len(status_tasks)} historical tasks match"
+                    )
+                else:
+                    summary.setText(
+                        f"{count} historical task{'s' if count != 1 else ''}"
+                        if count
+                        else "No historical tasks yet. Completed tasks will appear here."
+                    )
+
+    @staticmethod
+    def _sort_tasks(
+        tasks: list[Task], sort_mode: str | None
+    ) -> list[Task]:
+        if sort_mode == "priority_desc":
+            priority_order = {"High": 0, "Normal": 1, "Low": 2}
+            return sorted(tasks, key=lambda task: priority_order[task["priority"]])
+        if sort_mode == "priority_asc":
+            priority_order = {"Low": 0, "Normal": 1, "High": 2}
+            return sorted(tasks, key=lambda task: priority_order[task["priority"]])
+        if sort_mode not in {"created_asc", "created_desc"}:
+            return tasks
+
+        dated_tasks = []
+        undated_tasks = []
+        for task in tasks:
+            try:
+                date.fromisoformat(task["created_at"])
+            except ValueError:
+                undated_tasks.append(task)
+            else:
+                dated_tasks.append(task)
+        dated_tasks.sort(
+            key=lambda task: date.fromisoformat(task["created_at"]),
+            reverse=sort_mode == "created_desc",
+        )
+        return dated_tasks + undated_tasks
+
+    @staticmethod
+    def _format_created_date(created_at: str) -> str:
+        if not created_at:
+            return ""
+        try:
+            return date.fromisoformat(created_at).strftime("%b %d, %Y").replace(
+                " 0", " "
+            )
+        except ValueError:
+            return created_at
+
+    @staticmethod
+    def _style_priority_selector(selector: QComboBox, priority: str) -> None:
+        priority_colors = {
+            "Low": "#027a48",
+            "Normal": "#667085",
+            "High": "#b42318",
+        }
+        selector.setStyleSheet(
+            f"QComboBox {{ color: {priority_colors[priority]}; "
+            "font-size: 12px; font-weight: 600; }"
+        )
+
+    @staticmethod
+    def _add_task_note(layout: QVBoxLayout, text: str) -> None:
+        notes_layout = QHBoxLayout()
+        notes_layout.setContentsMargins(28, 0, 40, 0)
+        notes_label = QLabel(text)
+        notes_label.setWordWrap(True)
+        notes_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        notes_label.setStyleSheet("color: #667085; font-size: 12px;")
+        notes_layout.addWidget(notes_label)
+        layout.addLayout(notes_layout)
+
+    def add_tasks(self) -> None:
+        names = parse_tasks(self.input.toPlainText())
+        if not names:
+            return
+        previous_tasks = self.tasks
+        self.tasks = self.tasks + [
+            {
+                "id": uuid.uuid4().hex,
+                "text": name,
+                "completed": False,
+                "notes": "",
+                "completion_note": "",
+                "completed_at": "",
+                "created_at": date.today().isoformat(),
+                "due_date": "",
+                "priority": "Normal",
+            }
+            for name in names
+        ]
+        if self.save_tasks():
+            self.input.clear()
+            self.tabs.setCurrentIndex(0)
+            self.render_tasks()
+        else:
+            self.tasks = previous_tasks
+
+    def set_completed(self, task_id: str, completed: bool) -> None:
+        task = next((item for item in self.tasks if item["id"] == task_id), None)
+        if task is None:
+            return
+
+        completion_note = ""
+        if completed:
+            dialog = CompletionNoteDialog(task["text"], self)
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                self.render_tasks()
+                return
+            completion_note = dialog.note()
+
+        previous_tasks = [task.copy() for task in self.tasks]
+        task["completed"] = completed
+        task["completion_note"] = completion_note if completed else ""
+        task["completed_at"] = date.today().isoformat() if completed else ""
+        if self.save_tasks():
+            self.render_tasks()
+        else:
+            self.tasks = previous_tasks
+            self.render_tasks()
+
+    def edit_task(self, task_id: str) -> None:
+        task = next((task for task in self.tasks if task["id"] == task_id), None)
+        if task is None:
+            return
+
+        dialog = TaskEditorDialog(
+            task["text"],
+            task["notes"],
+            task["due_date"],
+            task["priority"],
+            self,
+        )
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+
+        text, notes, due_date, priority = dialog.values()
+        if not text:
+            QMessageBox.warning(self, "Task cannot be empty", "Enter a task name.")
+            return
+
+        previous_tasks = [item.copy() for item in self.tasks]
+        task["text"] = text
+        task["notes"] = notes
+        task["due_date"] = due_date
+        task["priority"] = priority
+        if self.save_tasks():
+            self.render_tasks()
+        else:
+            self.tasks = previous_tasks
+
+    def update_task_priority(
+        self, task_id: str, priority: str, selector: QComboBox
+    ) -> None:
+        if priority not in TASK_PRIORITIES:
+            return
+        task = next((item for item in self.tasks if item["id"] == task_id), None)
+        if task is None or task["priority"] == priority:
+            return
+
+        previous = task["priority"]
+        task["priority"] = priority
+        self._style_priority_selector(selector, priority)
+        if self.save_tasks():
+            self.render_tasks()
+            return
+
+        task["priority"] = previous
+        blocker = QSignalBlocker(selector)
+        selector.setCurrentText(previous)
+        del blocker
+        self._style_priority_selector(selector, previous)
+
+    def delete_task(self, task_id: str) -> None:
+        previous_tasks = self.tasks
+        self.tasks = [task for task in self.tasks if task["id"] != task_id]
+        if self.save_tasks():
+            self.render_tasks()
+        else:
+            self.tasks = previous_tasks
+
+    def remove_completed(self) -> None:
+        previous_tasks = self.tasks
+        self.tasks = [task for task in self.tasks if not task["completed"]]
+        if self.tasks == previous_tasks:
+            return
+        if self.save_tasks():
+            self.render_tasks()
+        else:
+            self.tasks = previous_tasks
+
+
+def main() -> int:
+    app = QApplication(sys.argv)
+    app.setApplicationName("Task List Popup")
+    app.setOrganizationName("Personal Tools")
+    app.setStyle("Fusion")
+
+    data_dir = Path(
+        QStandardPaths.writableLocation(
+            QStandardPaths.StandardLocation.AppDataLocation
+        )
+    )
+    try:
+        instance_lock = acquire_instance_lock(data_dir / "task_list.lock")
+        if instance_lock is None:
+            return 0
+        store = TaskStore(data_dir / "tasks.json")
+        window = TaskListWindow(store, popup="--unlock" in sys.argv[1:])
+    except (OSError, ValueError) as error:
+        QMessageBox.critical(None, "Could not load tasks", str(error))
+        return 1
+
+    window.show()
+    if window.popup:
+        window.raise_()
+        window.activateWindow()
+    try:
+        return app.exec()
+    finally:
+        instance_lock.unlock()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
