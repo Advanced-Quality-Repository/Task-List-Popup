@@ -1,0 +1,35 @@
+# Change Log
+
+Versions use `MAJOR.MINOR.PATCH`; dates use ISO format (`YYYY-MM-DD`).
+
+## 1.0.5 - 2026-12-08
+
+- Add a three-day status-update reminder to current tasks without reordering
+  the manually prioritized list.
+
+## 1.0.4 - 2026-12-07
+
+- Point Windows shortcuts directly at the installed icon asset to avoid stale
+  executable-icon cache entries.
+
+## 1.0.3 - 2026-12-07
+
+- Applied the supplied artwork to the app window, executable, installer, and
+  Start menu/Desktop shortcuts.
+
+## 1.0.2 - 2026-12-07
+
+- Split task rendering, sorting, persistence, and task actions into
+  `task_workflows.py`, leaving `task_window.py` focused on window and page
+  construction.
+
+## 1.0.1 - 2026-12-07
+
+- Split the application launcher, task window, program/gage workflows, dialogs,
+  and task utilities into separate Python modules.
+- Documented module responsibilities and runtime call relationships.
+- Added this date- and version-based change log.
+
+## 1.0.0 - 2026-12-03
+
+- Established the first packaged Windows installer release.
