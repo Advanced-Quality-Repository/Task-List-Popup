@@ -9,7 +9,7 @@ import copy
 import uuid
 from datetime import date
 
-from PyQt6.QtCore import QSignalBlocker, QTimer, Qt
+from PyQt6.QtCore import QSignalBlocker, QSize, QTimer, Qt, pyqtSignal
 from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import (
     QComboBox,
@@ -30,6 +30,7 @@ from PyQt6.QtWidgets import (
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -59,6 +60,97 @@ DRAFT_GAGE_ID = "__new_gage_draft__"
 FROZEN_PROGRAM_COLUMNS = 2
 
 
+class FreezeColumnHeaderView(QHeaderView):
+    freezeRequested = pyqtSignal(int)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(Qt.Orientation.Horizontal, parent)
+        self.setMinimumSectionSize(44)
+        self.setSectionsClickable(True)
+        self._frozen_column_count = 0
+        self._freeze_buttons: dict[int, QToolButton] = {}
+        self.sectionCountChanged.connect(self._refresh_freeze_buttons)
+        self.sectionResized.connect(
+            lambda _column, _old, _new: self._position_freeze_buttons()
+        )
+        self.sectionMoved.connect(
+            lambda _column, _old, _new: self._position_freeze_buttons()
+        )
+        self.geometriesChanged.connect(self._position_freeze_buttons)
+        self._refresh_freeze_buttons()
+
+    def set_frozen_column_count(self, count: int) -> None:
+        self._frozen_column_count = count
+        self._update_freeze_buttons()
+
+    def sectionSizeFromContents(self, logical_index: int) -> QSize:
+        size = super().sectionSizeFromContents(logical_index)
+        size.setWidth(size.width() + 22)
+        return size
+
+    def _refresh_freeze_buttons(self, *_args) -> None:
+        for column in range(self.count()):
+            if column not in self._freeze_buttons:
+                button = QToolButton(self.viewport())
+                button.setObjectName(f"freezeColumnButton_{column}")
+                button.setText("F")
+                button.setCheckable(True)
+                button.setFixedSize(18, 18)
+                button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+                button.setToolTip(
+                    "Freeze this column and all columns to its left. "
+                    "Click a frozen column to unfreeze it and columns to its right."
+                )
+                button.setAccessibleName(f"Freeze through column {column + 1}")
+                button.setStyleSheet(
+                    "QToolButton { border: 1px solid #87909b; border-radius: 3px; "
+                    "padding: 0; background: #f3f4f6; color: #4b5563; }"
+                    "QToolButton:checked { background: #c6e7c4; "
+                    "border-color: #3a7d44; color: #1d5e26; }"
+                )
+                button.clicked.connect(
+                    lambda _checked=False, index=column: self.freezeRequested.emit(
+                        index
+                    )
+                )
+                self._freeze_buttons[column] = button
+        for column in tuple(self._freeze_buttons):
+            if column >= self.count():
+                self._freeze_buttons.pop(column).deleteLater()
+        self._update_freeze_buttons()
+
+    def _update_freeze_buttons(self) -> None:
+        for column, button in self._freeze_buttons.items():
+            button.setChecked(column < self._frozen_column_count)
+            button.setVisible(
+                column < self.count() and not self.isSectionHidden(column)
+            )
+        self._position_freeze_buttons()
+
+    def _position_freeze_buttons(self) -> None:
+        for column, button in self._freeze_buttons.items():
+            if column >= self.count() or self.isSectionHidden(column):
+                button.hide()
+                continue
+            x = (
+                self.sectionViewportPosition(column)
+                + self.sectionSize(column)
+                - button.width()
+                - 2
+            )
+            y = (self.viewport().height() - button.height()) // 2
+            button.move(x, y)
+            button.show()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._position_freeze_buttons()
+
+    def scrollContentsBy(self, dx: int, dy: int) -> None:
+        super().scrollContentsBy(dx, dy)
+        self._position_freeze_buttons()
+
+
 class FrozenColumnTableWidget(QTableWidget):
     def __init__(
         self,
@@ -69,7 +161,11 @@ class FrozenColumnTableWidget(QTableWidget):
     ) -> None:
         super().__init__(rows, columns, parent)
         self.frozen_columns = frozen_columns
+        self.setHorizontalHeader(FreezeColumnHeaderView(self))
         self.frozen_view = QTableView(self)
+        self.frozen_view.setHorizontalHeader(
+            FreezeColumnHeaderView(self.frozen_view)
+        )
         self.frozen_view.setModel(self.model())
         self.frozen_view.setSelectionModel(self.selectionModel())
         self.frozen_view.setEditTriggers(QTableView.EditTrigger.NoEditTriggers)
@@ -90,25 +186,59 @@ class FrozenColumnTableWidget(QTableWidget):
         self.horizontalHeader().sectionResized.connect(
             self._sync_frozen_column_width
         )
+        self.horizontalHeader().freezeRequested.connect(
+            self._toggle_frozen_column
+        )
+        self.frozen_view.horizontalHeader().freezeRequested.connect(
+            self._toggle_frozen_column
+        )
         self.verticalScrollBar().valueChanged.connect(
             self.frozen_view.verticalScrollBar().setValue
         )
-        for column in range(frozen_columns, columns):
-            self.frozen_view.setColumnHidden(column, True)
-        for column in range(frozen_columns):
-            self.setColumnHidden(column, True)
+        self._frozen_column_widths = [
+            self.columnWidth(column) for column in range(columns)
+        ]
+        self.set_frozen_column_count(frozen_columns)
         self._position_frozen_view()
 
     def _sync_frozen_column_width(
         self, column: int, _old_width: int, new_width: int
     ) -> None:
-        if column < self.frozen_columns:
-            self.frozen_view.setColumnWidth(column, new_width)
+        if new_width > 0:
+            self._frozen_column_widths[column] = new_width
+            if column < self.frozen_columns:
+                self.frozen_view.setColumnWidth(column, new_width)
             self._position_frozen_view()
+
+    def _toggle_frozen_column(self, column: int) -> None:
+        count = column if column < self.frozen_columns else column + 1
+        self.set_frozen_column_count(count)
+
+    def set_frozen_column_count(self, count: int) -> None:
+        self.frozen_columns = max(0, min(count, self.columnCount()))
+        for column in range(self.columnCount()):
+            self.setColumnHidden(column, column < self.frozen_columns)
+            self.frozen_view.setColumnHidden(
+                column, column >= self.frozen_columns
+            )
+        for column in range(self.frozen_columns):
+            self.frozen_view.setColumnWidth(
+                column, self._frozen_column_widths[column]
+            )
+            self.frozen_view.resizeColumnToContents(column)
+            self._frozen_column_widths[column] = self.frozen_view.columnWidth(
+                column
+            )
+        self.horizontalHeader().set_frozen_column_count(self.frozen_columns)
+        self.frozen_view.horizontalHeader().set_frozen_column_count(
+            self.frozen_columns
+        )
+        self._position_frozen_view()
 
     def _position_frozen_view(self) -> None:
         frozen_width = sum(
-            self.columnWidth(column) for column in range(self.frozen_columns)
+            self.frozen_view.columnWidth(column)
+            for column in range(self.frozen_columns)
         )
         self.frozen_view.setGeometry(
             self.verticalHeader().width(),
@@ -116,7 +246,17 @@ class FrozenColumnTableWidget(QTableWidget):
             frozen_width,
             self.viewport().height() + self.horizontalHeader().height(),
         )
-        self.frozen_view.raise_()
+        self.frozen_view.setVisible(self.frozen_columns > 0)
+        if self.frozen_columns:
+            self.frozen_view.raise_()
+
+    def resize_frozen_columns_to_contents(self) -> None:
+        for column in range(self.frozen_columns):
+            self.frozen_view.resizeColumnToContents(column)
+            self._frozen_column_widths[column] = self.frozen_view.columnWidth(
+                column
+            )
+        self._position_frozen_view()
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
@@ -222,6 +362,7 @@ class ProgramManagementMixin:
             header_item = self.program_table.horizontalHeaderItem(column)
             header_item.setBackground(color)
             header_item.setForeground(QColor("#263238"))
+        self.program_table.resize_frozen_columns_to_contents()
         page_layout.addWidget(self.program_table, 2)
 
         self._render_program_tabs()
@@ -983,6 +1124,7 @@ class ProgramManagementMixin:
                     else:
                         item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
                     self.program_table.setItem(row, column, item)
+            self.program_table.resize_frozen_columns_to_contents()
         finally:
             self.program_table.setSortingEnabled(sorting_was_enabled)
             self.program_table.blockSignals(signals_were_blocked)

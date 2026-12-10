@@ -19,10 +19,12 @@ in the preview are editable in `YYYY-MM-DD` format. Each program can contain
 multiple gages. Use New Gage to start a blank, unsaved entry; fill its fields
 and click Add Gage to save it to the preview. Select a saved gage to edit its
 details. The preview lists every saved gage in the selected program; click a
-column header to sort by that column. Program and Type stay frozen while
-scrolling horizontally through the preview. Search across all programs by
-program, type, supplier, gage name, or gage number. Each gage also has a persistent
-Notes area beside its details. Type and Supplier fields suggest matching values
+column header to sort by that column. Click the **F** toggle in a column header
+to freeze that column and every column to its left while scrolling horizontally.
+Click a frozen column's toggle to unfreeze it and all columns to its right.
+Search across all programs by program, type, supplier, gage name, or gage number.
+Each gage also has a persistent Notes area beside its details. Type and Supplier
+fields suggest matching values
 from previously saved gages. Select a preview row and use Delete Selected Gage
 to remove it after confirmation; Undo Delete is available for 10 seconds. Use
 Write to Excel to replace the contents of the `Gage Summary` worksheet in the

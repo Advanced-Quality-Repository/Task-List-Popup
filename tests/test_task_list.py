@@ -26,6 +26,8 @@ from PyQt6.QtWidgets import (
     QPushButton,
     QRadioButton,
     QScrollArea,
+    QTableWidgetItem,
+    QToolButton,
 )
 
 from task_list import (
@@ -699,6 +701,7 @@ class TaskListWindowTests(unittest.TestCase):
             self.assertFalse(frozen.isColumnHidden(1))
             self.assertTrue(frozen.isColumnHidden(2))
             self.assertGreater(table.horizontalScrollBar().maximum(), 0)
+            self.assertGreater(frozen.width(), 0)
 
             table.horizontalScrollBar().setValue(
                 table.horizontalScrollBar().maximum()
@@ -708,6 +711,73 @@ class TaskListWindowTests(unittest.TestCase):
             self.assertGreater(table.horizontalScrollBar().value(), 0)
             self.assertEqual(frozen.x(), initial_x)
             self.assertEqual(frozen.model(), table.model())
+
+    def test_program_preview_header_button_freezes_through_selected_column(self):
+        with tempfile.TemporaryDirectory() as directory:
+            window = TaskListWindow(
+                TaskStore(Path(directory) / "tasks.json"),
+                program_store=ProgramStore(Path(directory) / "programs.json"),
+            )
+            self.addCleanup(window.close)
+            window.resize(1200, 850)
+            window.show()
+            window.tabs.setCurrentIndex(2)
+            self.app.processEvents()
+
+            table = window.program_table
+            frozen = window.frozen_program_table
+            table.setRowCount(1)
+            table.setItem(0, 0, QTableWidgetItem("Visible program"))
+            gage_column = next(
+                index
+                for index, (label, _field) in enumerate(PROGRAM_TABLE_FIELDS)
+                if label == "Gage"
+            )
+            table.setItem(0, gage_column, QTableWidgetItem("GAGE-001"))
+            self.app.processEvents()
+            button = table.horizontalHeader().findChild(
+                QToolButton, f"freezeColumnButton_{gage_column}"
+            )
+            self.assertIsNotNone(button)
+            self.assertTrue(button.isVisible())
+
+            QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+            self.app.processEvents()
+
+            self.assertEqual(table.frozen_columns, gage_column + 1)
+            self.assertTrue(button.isChecked())
+            for column in range(gage_column + 1):
+                self.assertTrue(table.isColumnHidden(column))
+                self.assertFalse(frozen.isColumnHidden(column))
+            self.assertGreater(frozen.width(), 0)
+            self.assertEqual(
+                frozen.model().index(0, 0).data(), "Visible program"
+            )
+            self.assertEqual(
+                frozen.model().index(0, gage_column).data(), "GAGE-001"
+            )
+            initial_x = frozen.x()
+            table.horizontalScrollBar().setValue(
+                table.horizontalScrollBar().maximum()
+            )
+            self.app.processEvents()
+            self.assertEqual(frozen.x(), initial_x)
+            self.assertTrue(
+                frozen.visualRect(
+                    frozen.model().index(0, gage_column)
+                ).isValid()
+            )
+
+            unfreeze_button = frozen.horizontalHeader().findChild(
+                QToolButton, f"freezeColumnButton_{gage_column}"
+            )
+            self.assertTrue(unfreeze_button.isVisible())
+            QTest.mouseClick(unfreeze_button, Qt.MouseButton.LeftButton)
+            self.app.processEvents()
+
+            self.assertEqual(table.frozen_columns, gage_column)
+            self.assertFalse(table.isColumnHidden(gage_column))
+            self.assertTrue(frozen.isColumnHidden(gage_column))
 
     def test_preview_lists_each_gage_and_updates_dates_by_row(self):
         with tempfile.TemporaryDirectory() as directory:

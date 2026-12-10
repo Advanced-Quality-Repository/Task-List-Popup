@@ -2,6 +2,13 @@
 
 Versions use `MAJOR.MINOR.PATCH`; dates use ISO format (`YYYY-MM-DD`).
 
+## 1.0.7 - 2026-12-10
+
+- Add per-column freeze toggles to the Programs preview; freezing a column also
+  keeps every column to its left visible.
+- Keep frozen preview columns visible and sized after the scrolling table hides
+  them.
+
 ## 1.0.6 - 2026-12-10
 
 - Verify Excel confirms the exported gage data and identify the target workbook.
