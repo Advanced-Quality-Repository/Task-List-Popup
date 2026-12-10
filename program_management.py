@@ -26,6 +26,7 @@ from PyQt6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QRadioButton,
+    QTableView,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
@@ -55,6 +56,72 @@ PROGRAM_INFO_LAYOUT = {
 }
 
 DRAFT_GAGE_ID = "__new_gage_draft__"
+FROZEN_PROGRAM_COLUMNS = 2
+
+
+class FrozenColumnTableWidget(QTableWidget):
+    def __init__(
+        self,
+        rows: int,
+        columns: int,
+        frozen_columns: int,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(rows, columns, parent)
+        self.frozen_columns = frozen_columns
+        self.frozen_view = QTableView(self)
+        self.frozen_view.setModel(self.model())
+        self.frozen_view.setSelectionModel(self.selectionModel())
+        self.frozen_view.setEditTriggers(QTableView.EditTrigger.NoEditTriggers)
+        self.frozen_view.setSelectionBehavior(
+            QTableView.SelectionBehavior.SelectRows
+        )
+        self.frozen_view.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+        self.frozen_view.setVerticalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+        self.frozen_view.verticalHeader().hide()
+        self.frozen_view.horizontalHeader().setSectionResizeMode(
+            QHeaderView.ResizeMode.Fixed
+        )
+        self.frozen_view.setSortingEnabled(True)
+        self.horizontalHeader().sectionResized.connect(
+            self._sync_frozen_column_width
+        )
+        self.verticalScrollBar().valueChanged.connect(
+            self.frozen_view.verticalScrollBar().setValue
+        )
+        for column in range(frozen_columns, columns):
+            self.frozen_view.setColumnHidden(column, True)
+        for column in range(frozen_columns):
+            self.setColumnHidden(column, True)
+        self._position_frozen_view()
+
+    def _sync_frozen_column_width(
+        self, column: int, _old_width: int, new_width: int
+    ) -> None:
+        if column < self.frozen_columns:
+            self.frozen_view.setColumnWidth(column, new_width)
+            self._position_frozen_view()
+
+    def _position_frozen_view(self) -> None:
+        frozen_width = sum(
+            self.columnWidth(column) for column in range(self.frozen_columns)
+        )
+        self.frozen_view.setGeometry(
+            self.verticalHeader().width(),
+            0,
+            frozen_width,
+            self.viewport().height() + self.horizontalHeader().height(),
+        )
+        self.frozen_view.raise_()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._position_frozen_view()
+
 
 class ProgramManagementMixin:
     def _create_programs_page(self) -> QWidget:
@@ -114,9 +181,12 @@ class ProgramManagementMixin:
         )
         preview_header.addWidget(self.undo_gage_button)
         page_layout.addLayout(preview_header)
-        self.program_table = QTableWidget(
-            0, len(PROGRAM_TABLE_FIELDS) + len(PROGRAM_MILESTONES)
+        self.program_table = FrozenColumnTableWidget(
+            0,
+            len(PROGRAM_TABLE_FIELDS) + len(PROGRAM_MILESTONES),
+            FROZEN_PROGRAM_COLUMNS,
         )
+        self.frozen_program_table = self.program_table.frozen_view
         headers = [label for label, _ in PROGRAM_TABLE_FIELDS]
         headers.extend(PROGRAM_MILESTONES)
         self.program_table.setHorizontalHeaderLabels(headers)
@@ -559,15 +629,16 @@ class ProgramManagementMixin:
 
     def write_to_excel(self) -> None:
         try:
-            row_count = export_programs_to_open_excel(self.programs)
+            result = export_programs_to_open_excel(self.programs)
         except RuntimeError as error:
             QMessageBox.warning(self, "Could not write to Excel", str(error))
             return
         QMessageBox.information(
             self,
             "Excel updated",
-            f"Wrote {row_count} gage row(s) to the Gage Summary worksheet. "
-            "Save the workbook in Excel to keep these changes.",
+            f"Verified {result.rows_written} gage row(s) in the Gage Summary "
+            f"worksheet of '{result.workbook_name}'. The worksheet is now "
+            "selected in Excel. Save the workbook to keep these changes.",
         )
 
     def delete_selected_gage(self) -> None:
@@ -948,6 +1019,7 @@ class ProgramManagementMixin:
             item = self.program_table.item(row, 0)
             if item is None:
                 self.program_table.setRowHidden(row, True)
+                self.frozen_program_table.setRowHidden(row, True)
                 continue
             program_id = item.data(Qt.ItemDataRole.UserRole + 1)
             gage_id = item.data(Qt.ItemDataRole.UserRole)
@@ -955,6 +1027,7 @@ class ProgramManagementMixin:
             gage = gages_by_key.get((program_id, gage_id))
             if program is None or gage is None:
                 self.program_table.setRowHidden(row, True)
+                self.frozen_program_table.setRowHidden(row, True)
                 continue
             searchable_values = (
                 program["name"],
@@ -970,6 +1043,9 @@ class ProgramManagementMixin:
                 query in value.casefold() for value in searchable_values
             )
             self.program_table.setRowHidden(row, not (in_scope and matches))
+            self.frozen_program_table.setRowHidden(
+                row, not (in_scope and matches)
+            )
 
     def _update_milestone_from_table(self, item: QTableWidgetItem) -> None:
         milestone_column = item.column() - len(PROGRAM_TABLE_FIELDS)

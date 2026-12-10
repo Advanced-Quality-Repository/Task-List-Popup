@@ -34,6 +34,7 @@ from task_list import (
     TaskListWindow,
     acquire_instance_lock,
 )
+from excel_export import ExportResult
 from task_storage import (
     PROGRAM_MILESTONES,
     PROGRAM_TABLE_FIELDS,
@@ -667,7 +668,7 @@ class TaskListWindowTests(unittest.TestCase):
             with (
                 patch(
                     "program_management.export_programs_to_open_excel",
-                    return_value=2,
+                    return_value=ExportResult(2, "Book2.xlsx"),
                 ) as export,
                 patch.object(QMessageBox, "information") as information,
             ):
@@ -675,6 +676,38 @@ class TaskListWindowTests(unittest.TestCase):
 
             export.assert_called_once_with(window.programs)
             information.assert_called_once()
+            self.assertIn("Book2.xlsx", information.call_args.args[2])
+
+    def test_program_preview_keeps_identifier_columns_visible_when_scrolling(self):
+        with tempfile.TemporaryDirectory() as directory:
+            window = TaskListWindow(
+                TaskStore(Path(directory) / "tasks.json"),
+                program_store=ProgramStore(Path(directory) / "programs.json"),
+            )
+            self.addCleanup(window.close)
+            window.resize(980, 780)
+            window.show()
+            window.tabs.setCurrentIndex(2)
+            self.app.processEvents()
+
+            table = window.program_table
+            frozen = window.frozen_program_table
+            initial_x = frozen.x()
+            self.assertTrue(table.isColumnHidden(0))
+            self.assertTrue(table.isColumnHidden(1))
+            self.assertFalse(frozen.isColumnHidden(0))
+            self.assertFalse(frozen.isColumnHidden(1))
+            self.assertTrue(frozen.isColumnHidden(2))
+            self.assertGreater(table.horizontalScrollBar().maximum(), 0)
+
+            table.horizontalScrollBar().setValue(
+                table.horizontalScrollBar().maximum()
+            )
+            self.app.processEvents()
+
+            self.assertGreater(table.horizontalScrollBar().value(), 0)
+            self.assertEqual(frozen.x(), initial_x)
+            self.assertEqual(frozen.model(), table.model())
 
     def test_preview_lists_each_gage_and_updates_dates_by_row(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -5,6 +5,8 @@ chooses Write to Excel. This module reads schemas from task_storage.py and does
 not import UI code.
 """
 
+from typing import NamedTuple
+
 from task_storage import PROGRAM_MILESTONES, PROGRAM_TABLE_FIELDS, Program
 
 SHEET_NAME = "Gage Summary"
@@ -12,6 +14,11 @@ EXPORT_HEADERS = tuple(label for label, _ in PROGRAM_TABLE_FIELDS) + (
     *PROGRAM_MILESTONES,
     "Notes",
 )
+
+
+class ExportResult(NamedTuple):
+    rows_written: int
+    workbook_name: str
 
 
 def build_export_rows(programs: list[Program]) -> list[tuple[str, ...]]:
@@ -32,7 +39,7 @@ def build_export_rows(programs: list[Program]) -> list[tuple[str, ...]]:
 
 def export_programs_to_open_excel(
     programs: list[Program], sheet_name: str = SHEET_NAME
-) -> int:
+) -> ExportResult:
     try:
         import pywintypes
         from win32com.client import GetActiveObject
@@ -41,6 +48,11 @@ def export_programs_to_open_excel(
             "Excel integration is unavailable. Install the app dependencies first."
         ) from error
 
+    rows = build_export_rows(programs)
+    if not rows:
+        raise RuntimeError("There are no saved gage records to write to Excel.")
+
+    data = [EXPORT_HEADERS, *rows]
     try:
         excel = GetActiveObject("Excel.Application")
     except pywintypes.com_error as error:
@@ -64,15 +76,38 @@ def export_programs_to_open_excel(
             worksheet = worksheets.Add()
             worksheet.Name = sheet_name
 
-        data = [EXPORT_HEADERS, *build_export_rows(programs)]
+        workbook.Activate()
+        worksheet.Activate()
         worksheet.UsedRange.ClearContents()
         destination = worksheet.Range("A1").Resize(len(data), len(EXPORT_HEADERS))
         destination.NumberFormat = "@"
         destination.Value = tuple(data)
+        written_data = destination.Value
+        if (
+            not isinstance(written_data, tuple)
+            or len(written_data) != len(data)
+            or any(
+                not isinstance(written_row, tuple)
+                or len(written_row) != len(EXPORT_HEADERS)
+                or any(
+                    expected_value
+                    and actual_value != expected_value
+                    for actual_value, expected_value in zip(
+                        written_row, expected_row
+                    )
+                )
+                for written_row, expected_row in zip(written_data, data)
+            )
+        ):
+            raise RuntimeError(
+                f"Excel did not confirm the gage data in '{workbook.Name}'."
+            )
+
         worksheet.Range("A1").Resize(1, len(EXPORT_HEADERS)).Font.Bold = True
         worksheet.Columns.AutoFit()
+        worksheet.Range("A1").Select()
     except pywintypes.com_error as error:
         raise RuntimeError(
             f"Excel could not update the '{sheet_name}' worksheet."
         ) from error
-    return len(data) - 1
+    return ExportResult(len(rows), workbook.Name)

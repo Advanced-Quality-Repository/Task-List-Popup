@@ -2,6 +2,11 @@
 
 Versions use `MAJOR.MINOR.PATCH`; dates use ISO format (`YYYY-MM-DD`).
 
+## 1.0.6 - 2026-12-10
+
+- Verify Excel confirms the exported gage data and identify the target workbook.
+- Keep Program and Type columns fixed while horizontally scrolling the preview.
+
 ## 1.0.5 - 2026-12-08
 
 - Add a three-day status-update reminder to current tasks without reordering
